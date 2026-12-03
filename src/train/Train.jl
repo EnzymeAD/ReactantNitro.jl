@@ -371,7 +371,8 @@ end
 
 The last step of `train!` under `restore_best = true`: load `ps` and `st` from this run's selected
 checkpoint, `nitro.best_checkpoint`, which is scoped to the handle's own run and the
-checkpointer's current metric. `checkpoint_source` becomes that file, so export provenance names it, and
+checkpointer's current metric. `checkpoint_source` becomes that file, so export provenance names it,
+`trained_run_id` and `trained_run_url` become the record's (this run's, not a `weights` source's), and
 `restored_best` records it for `show` and for the refusal of a further `train!`. A run that saved
 no scored checkpoint warns and keeps its final weights.
 """
@@ -392,6 +393,8 @@ function restore_best!(nitro::Nitro)
     nitro.ema_weights === nothing || record.ema === nothing ||
         (nitro.ema_weights = place_replicated(from_host(to_host(record.ema)), nitro.mesh))
     nitro.checkpoint_source = bc.path
+    # The weights are now this run's, so their provenance names this run, not a `weights` source.
+    nitro.trained_run_id, nitro.trained_run_url = record.run_id, record.run_url
     nitro.restored_best = (;
         path = bc.path, epoch = bc.epoch, metric = bc.metric, score = bc.score,
         run = hasproperty(bc, :run) ? bc.run : checkpoint_run(nitro),
@@ -428,6 +431,7 @@ function restore_average!(nitro::Nitro, avg)
     end
     nitro.checkpoint_source = describe(src)
     nitro.averaged_from = record.averaged_from
+    nitro.trained_run_id, nitro.trained_run_url = record.run_id, record.run_url
     nitro.restored_best = (;
         path = describe(src), epoch = maximum(src.epochs), average = avg, epochs = src.epochs,
         run = ck.run,

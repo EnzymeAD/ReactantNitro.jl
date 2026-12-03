@@ -131,7 +131,8 @@ logger_state(::Nothing) = nothing
     reattach!(lgr, state) -> nothing
 
 Point a logger back at the logged run that `state` (from [`logger_state`](@ref)) identifies.
-Setup calls it on resume, before any metric is logged. There is no default method; a logger needs
+Setup calls it on resume, before any metric is logged, and never on a weights-only load
+(`weights = ...`), which continues no logged run. There is no default method; a logger needs
 one exactly when its `logger_state` can return something other than `nothing`. Resuming into a
 logger of a different type than the one that wrote the record is refused, naming both.
 """

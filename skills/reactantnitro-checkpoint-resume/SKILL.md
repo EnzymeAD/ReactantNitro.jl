@@ -220,7 +220,14 @@ n = Nitro(MyExp, :baseline; run_dir = "runs/my_run", weights = "a1b2c3d4" => :be
 n = Nitro(MyExp, :baseline; run_dir = "runs/my_run", weights = :all => :best)        # best of all
 ```
 
-That is the construction for evaluation, mining and export. With the handle that trained still in
+That is the construction for evaluation, mining and export. **A `weights` load never reattaches the
+logger**, whatever the source (a path, `run => :best | :latest`, `run => Average(sel)`, `load_ema`,
+`restore_optimizer`): it continues no logged run, so the handle logs to its own logger's experiment,
+and the source's `logger_state` is ignored (a different logger type, or none, is fine). The source
+run's `run_id` and `run_url` survive as provenance only, `trained_run_id` in an exported bundle,
+until `restore_best` replaces them with the run that wrote the restored checkpoint. Only `resume`
+reattaches. Before 0.2.5 a `weights` load from a record carrying `logger_state` reattached to, and
+reopened, the source run's experiment. With the handle that trained still in
 hand, `weights = trained => :best` names the record of THAT handle's run, whatever else has written
 to its directory since. The gate tools take the same sources as strings (`weights = "latest =>
 best"`).
@@ -318,7 +325,7 @@ normalize on the way in.**
 Restored: parameters, layer state, optimizer state including its moments, the step and epoch counters,
 the seed, derived-value bookkeeping, and the `EarlyStopping` counters when the resumed policy watches
 the same metric and mode. The logger reattaches so a resumed run extends one history
-rather than opening a second.
+rather than opening a second; this is the only path that reattaches (a `weights` load never does).
 
 **Recomputed, not restored:** derived values. `derive` runs again, so resuming against changed data
 picks up new values. They are recorded in the record so a change is visible after the fact.

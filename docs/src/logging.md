@@ -171,6 +171,8 @@ through JLD2 and outlives the process.
 backend that defines neither verb keeps working. If `logger_state` returns anything else,
 `reattach!` is **required**, and a missing method is a `MethodError`. The record stores the
 logger's type with its state, and a resume into a different logger type is refused with both names.
+Only `resume` reattaches: a `weights` load continues no logged run, so it ignores the record's state
+and logs to its own logger's experiment, under any logger type or none.
 
 `run_id`, `run_url` and `logger_info` are informational, for humans and for tools.
 `logger_info(nitro)` is what the Kaimon `nitro_logger` tool renders; see [Kaimon](kaimon.md).

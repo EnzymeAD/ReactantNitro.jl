@@ -158,7 +158,9 @@ mutable struct Nitro
 
     # The run that trained these weights, from the restored record. A `weights = path`
     # construction gets a fresh logger, so this handle's own `run_id` would name the exporting
-    # process rather than the training run. `nothing` for fresh weights.
+    # process rather than the training run. `nothing` for fresh weights. Provenance only, never
+    # this handle's identity (that is its logger's); `restore_best` replaces it with the run that
+    # wrote the restored checkpoint.
     trained_run_id::Any
     trained_run_url::Any
 
