@@ -390,10 +390,12 @@ end
 device_schedule_values(sched, step::Integer) =
     sched === nothing ? (;) : map(f -> f(step), sched.device)
 
-# `eltype(ConcretePJRTNumber{Float32,1})` is the type itself (Base's non-array fallback), so the
-# scalar case converts to `typeof(old)`, which is right whether the field is already on device or
-# still a host `Number`; `to_device` is idempotent over both.
+# `eltype(ConcretePJRTNumber{Float32,1})` is the type itself (Base's non-array fallback), so a host
+# field converts to `typeof(old)`. A device-resident field converts to its scalar type and lets
+# `to_device` place it: Reactant can build a `ConcretePJRTNumber{T, 1}` from a `T` but not the
+# `ConcretePJRTNumber{T, D}` of a `D`-device mesh, and `to_device(x; mesh)` restores the field's type.
 _coerce_scheduled(old, new::Number, ::Symbol) = convert(typeof(old), new)
+_coerce_scheduled(::Reactant.ConcreteRNumber{T}, new::Number, ::Symbol) where {T} = convert(T, new)
 function _coerce_scheduled(old, new::AbstractArray, name::Symbol)
     size(new) == size(old) || error(
         """

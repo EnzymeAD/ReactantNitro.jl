@@ -371,6 +371,49 @@ end
     @test num("sam_maxdiff") < 1.0e-5
 end
 
+# A scheduled `Device` field on the mesh. Every step rebuilds it from the schedule's host value, and
+# the mesh's `ConcretePJRTNumber{T, 2}` has no constructor from a `T` (only the single-device type
+# does), so the rebuild has to go through the scalar type. Found on a two-card run, 2026-12-04.
+@testitem "multi_device device schedule" setup = [MultiDevice] timeout = 1200 begin
+    using Test
+
+    ok, got = run_on_two_devices(
+        raw"""
+        using ReactantNitro: CACHE, grad_program
+        @experiment struct WExp
+            max_epochs::Int = 2
+            w::Device{Float32} = 1.0f0
+        end
+        ReactantNitro.build_model(::WExp, rng) = (
+            m = Chain(Dense(4 => 16, tanh), Dense(16 => 2));
+            (m, Lux.setup(rng, m)...)
+        )
+        ReactantNitro.forward(::WExp, model, ps, st; x) = Lux.apply(model, x, ps, st)
+        ReactantNitro.loss(e::WExp, ŷ; y) = e.w * mean(abs2, ŷ .- y)
+
+        run!(; n_devs) = train!(Nitro(WExp(); run_dir = mktempdir(), n_devs, accum = 2, seed = 5,
+            checkpointer = nothing, data = (; train = vectors(4; seed = 3)),
+            schedules = (; w = _ -> t -> 0.25f0 * t)))
+
+        try
+            s1 = run!(; n_devs = 1)
+            ReactantNitro.cache_reset!()
+            s2 = run!(; n_devs = 2)
+            record("sched_grad_programs", count(k -> k[1] === grad_program, keys(CACHE)))
+            record("sched_maxdiff", maxdiff(flat(parameters(s1)), flat(parameters(s2))))
+            record("sched", "ok")
+        catch err
+            record("sched", firstline(err))
+        end
+        """
+    )
+    num(k) = parse(Float64, get(got, k, "NaN"))
+    @test ok
+    @test get(got, "sched", "<missing>") == "ok"
+    @test get(got, "sched_grad_programs", "") == "1"
+    @test num("sched_maxdiff") < 1.0e-5
+end
+
 # The EMA on the mesh: its update program writes in place, so the shadow must keep the mesh types
 # step after step, and the device count must stay throughput only.
 @testitem "multi_device ema" setup = [MultiDevice] timeout = 1200 begin
