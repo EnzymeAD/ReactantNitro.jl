@@ -7,10 +7,12 @@ description: >
   and keyword routing, what a hook may return and why a batch-reduced scalar may not be an
   output leaf, derived values, and what `Nitro(e)` does. Also the canonical model shape
   (one `@compact`, the experiment passed in by `forward`, never captured) and the rule for
-  `@trace` loops that read the experiment or a captured activation (`track_numbers = false`).
+  `@trace` loops that read the experiment or a captured activation (`track_numbers = false`),
+  and why a host constant must never be converted with a traced element type (`T.(array)`).
   Start here for any ReactantNitro task; this skill also indexes the rest. Invoke when
   writing a new experiment or model, porting a training loop onto ReactantNitro, adding a
-  knob to an existing one, writing a `@trace` loop, or reading one you did not write.
+  knob to an existing one, writing a `@trace` loop, or reading one you did not write, and
+  when a trace is unexpectedly slow or overflows the stack.
 ---
 
 # Authoring a ReactantNitro experiment
@@ -209,6 +211,42 @@ be; traced values such as `Device` fields stay traced. Three consequences:
 Write the loop body as a top-level function that takes what it reads as arguments, so the captures
 are exactly the call's arguments. Hoisting constant arrays out of the loop is then an optimization,
 not a requirement.
+
+## Host constants: never convert them with a traced element type
+
+```julia
+function smooth(x::AbstractArray{T}) where {T}
+    w = T.(gaussian_weights(64))                  # NO: T is TracedRNumber{Float32} under tracing
+    w = host_eltype(T).(gaussian_weights(64))     # YES: a plain Float32 array, a constant
+    return x .* w
+end
+
+host_eltype(::Type{T}) where {T} = T
+host_eltype(::Type{Reactant.TracedRNumber{T}}) where {T} = T
+```
+
+Inside a trace, `T` taken from a traced array's type is `Reactant.TracedRNumber{Float32}`, not
+`Float32`. So `T.(host_array)` does not make a constant: it makes an array of traced scalars, one per
+element. When that array meets a traced array in a broadcast or a matmul, Reactant joins the scalars
+into one traced array, and the cost of that join (inference and tracing) grows with the element
+count. Nothing raises. The trace just gets slower as the constant grows, until it overflows the
+stack.
+
+Measured on a model with a 508-element basis built this way, its gradient traced on a spawned task
+with the default 8 MB stack:
+
+- the trace died with a `StackOverflowError` inside Reactant's broadcast;
+- with a larger stack it ran for more than 40 minutes and used 19 GB before it was stopped;
+- with `host_eltype` the same trace completed normally.
+
+Smaller copies of the pattern elsewhere in that model each traced, but together they left the
+gradient trace with under 1.33x of stack to spare, so one more could have tipped it over.
+
+The rule, and the review check: in traced code, a constant built on the host keeps a host element
+type. Search `forward`, `loss` and everything they call for `T.(` and `convert(T,` where `T` comes
+from an argument's type. A scalar is fine (`T(0.5)` is one traced number); it is an array converted
+element by element that costs. Values that depend on the input, such as `zero(x)` or `similar(x)`,
+should stay traced and are not affected.
 
 ## One flat struct: no configuration struct inside a field
 
