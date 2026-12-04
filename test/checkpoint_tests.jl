@@ -749,6 +749,22 @@
     ReactantNitro.logger_state(::OtherLog) = nothing
     ReactantNitro.reattach!(::OtherLog, s) = nothing
 
+    # A keyed backend whose identity follows its key, recording every `reattach!` it receives, so a
+    # test can tell a reattached logger from one that only shares a type with the record's.
+    mutable struct CallLog
+        key::String
+        calls::Vector{Any}
+    end
+    CallLog(key) = CallLog(key, Any[])
+    ReactantNitro.log_metrics!(::CallLog, m; kwargs...) = nothing
+    ReactantNitro.log_params!(::CallLog, p) = nothing
+    ReactantNitro.log_other!(::CallLog, k, v) = nothing
+    ReactantNitro.finish!(::CallLog, s) = nothing
+    ReactantNitro.run_id(l::CallLog) = "run-" * l.key
+    ReactantNitro.run_url(l::CallLog) = "https://example.invalid/run-" * l.key
+    ReactantNitro.logger_state(l::CallLog) = (; key = l.key)
+    ReactantNitro.reattach!(l::CallLog, s) = (push!(l.calls, s); l.key = s.key; nothing)
+
     # Returns the live backend object rather than plain data, which the logger contract names as
     # the one
     # detail a backend author is likely to get wrong.
@@ -824,15 +840,65 @@
             @test err isa ErrorException
             @test occursin("no logger", err.msg)
 
-            # And the TYPE check still applies to a logger that IS passed on the weights-only path, so a
-            # mismatched backend cannot be handed another's opaque state.
-            err2 = try
-                Nitro(CkptMLP(); run_dir = dir, weights = latest, logger = HandleLog())
-                nothing
-            catch ex
-                ex
+            # Nor does the TYPE check apply on the weights-only path: the state is handed to no
+            # logger, so weights written under one backend can be evaluated or fine-tuned under another.
+            n2 = Nitro(CkptMLP(); run_dir = dir, weights = latest, logger = OtherLog())
+            @test n2 isa Nitro
+        end
+
+        @testset "only a RESUME reattaches; every weights-only source leaves the logger alone" begin
+            # The bug: setup reattached on any record, so `validate` on a new experiment with
+            # `weights = <a finished run's file>` reopened that run's experiment, and a training run
+            # built the same way would have logged its whole history into it.
+            src_dir = mktempdir()
+            train!(
+                Nitro(
+                    CkptMLP(); run_dir = src_dir, max_epochs = 2, ema = EMA(0.9),
+                    logger = CallLog("src")
+                )
+            )
+            latest = find_latest(TopKCheckpointer(; dir = src_dir), src_dir)
+            @test load_checkpoint(Checkpointer(), latest).logger_state == (; key = "src")
+
+            sources = (
+                "a path" => (; weights = latest),
+                "`run => :best`" => (; weights = :latest => :best),
+                "`run => :latest`" => (; weights = :latest => :latest),
+                "`run => Average(sel)`" => (; weights = :latest => Average(Last(2))),
+                "`load_ema = true`" => (; weights = latest, load_ema = true),
+                "`restore_optimizer = true`" => (; weights = latest, restore_optimizer = true),
+            )
+            for (what, kw) in sources
+                lg = CallLog("new")
+                n = Nitro(CkptMLP(); run_dir = src_dir, logger = lg, kw...)
+                @test isempty(lg.calls)                              # never reattached
+                @test run_id(n.logger) == "run-new"                  # this run's identity is its own
+                @test n.trained_run_id == "run-src"                  # the source, as provenance only
+                @test n.trained_run_url == "https://example.invalid/run-src"
+                @test current_epoch(n) == 0 && n.step == 0
             end
-            @test err2 isa ErrorException
+
+            # A resume still reattaches, before the first metric.
+            lg = CallLog("other")
+            n = Nitro(CkptMLP(); run_dir = src_dir, logger = lg, resume = :auto)
+            @test lg.calls == [(; key = "src")]
+            @test run_id(n.logger) == "run-src"
+
+            # A weights-only fine-tune writes its own identity into its checkpoints, and
+            # `restore_best` hands the export provenance this run rather than the source.
+            ft_dir = mktempdir()
+            lg = CallLog("ft")
+            ft = train!(
+                Nitro(
+                    CkptMLP(); run_dir = ft_dir, max_epochs = 1, logger = lg,
+                    weights = latest, restore_best = true
+                )
+            )
+            @test isempty(lg.calls)
+            rec = load_checkpoint(ft.checkpointer, find_latest(ft.checkpointer, ft_dir))
+            @test rec.run_id == "run-ft" && rec.logger_state == (; key = "ft")
+            @test ft.trained_run_id == "run-ft"
+            @test ReactantNitro.export_provenance(ft)["trained_run_id"] == "run-ft"
         end
 
         @testset "state with no `reattach!` fails LOUDLY, where the state is produced" begin

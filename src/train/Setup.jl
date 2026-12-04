@@ -44,7 +44,7 @@ to every program the handle compiles (see [`ReactantNitro.check_compile_options`
 | 9 | **Training only.** Flatten `ps`, build optimizer state, normalize it to device residency | Needs the layout |
 | 10 | Resolve routing against `typeof(compile_view(e))` from the first batch | Needs the batch schema and the hooks |
 | 11 | **Training only.** Check `length(train) % accum == 0`; resolve the horizon and call each schedule factory once | Needs `length(train)`, `accum`, `max_epochs` |
-| 12 | Reattach the logger on resume; log the parameters and the seed | Before the first compile, which can crash |
+| 12 | Reattach the logger on resume (never on a weights-only load); log the parameters and the seed | Before the first compile, which can crash |
 
 Steps 9 and 11 run after step 10. Each program is traced and compiled, against `compile_view(e)`,
 by the first verb that runs it.
@@ -104,7 +104,10 @@ not supported yet; `weights = other` takes the parameters.
 **`weights`** names where the initial parameters come from, and takes no training position: no
 step, no epoch, no schedule position, and no optimizer state unless `restore_optimizer` asks. A
 handle built this way that trains is a new run in `run_dir`, and a directory already holding
-checkpoints keeps them (under the default retention `scope = :run`).
+checkpoints keeps them (under the default retention `scope = :run`). It never reattaches the
+logger: a record's `logger_state` is read by `resume` only, so the handle logs to its own logger's
+run, whatever logger type wrote the record, and the source run's `run_id` and `run_url` are kept
+as the weights' provenance (`trained_run_id` in an export) rather than as this run's identity.
 
 - `weights = path` or `run => :best | :latest` restores `ps` and `st` from a checkpoint record, and
   the derived values with them, so `derive` is skipped and the construction works with no
@@ -632,10 +635,11 @@ function _build_nitro(
 
     # ── 12. the logger, BEFORE the first compile, which can crash ──────────────────
     # Reattachment before any metric is logged, so a backend continues one history rather than
-    # opening a second experiment.
+    # opening a second experiment. A resume only: a weights-only load (`weights = path`,
+    # `run => :best | :latest`, `run => Average(sel)`, `load_ema`) continues no run, and
+    # reattaching it would write this run's whole history into the source run's experiment.
     progress_phase!("starting logger")
-    record === nothing || record.logger_state === nothing ||
-        reattach!(logger, record.logger_state)
+    resumed && record.logger_state !== nothing && reattach!(logger, record.logger_state)
     # The preset name is logged with the config it produced, omitted when none. The resolved
     # prefetch settings are hyperparameters: `workers` derives from `-t`, and two runs of identical
     # code at different `-t` get a different partition of each epoch into accumulation groups.
@@ -666,7 +670,9 @@ function _build_nitro(
         Dict{Any, Any}(), resolved, total, batch_size, logger, nothing, checksums, preset,
         derived_keys,
         source === nothing ? nothing : String(source),
-        # The training run's identity, kept because it cannot be recovered later.
+        # The training run's identity, kept because it cannot be recovered later. Provenance of
+        # the weights only (export stamps it as `trained_run_id`); this handle's own identity is
+        # its logger's, which a weights-only load never reattaches.
         record === nothing ? nothing : record.run_id,
         record === nothing ? nothing : record.run_url,
         String(run_dir), Int(seed), Int(accum), Int(max_epochs), gradient_clip_norm,

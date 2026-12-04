@@ -57,3 +57,22 @@ buffers to the finalizer can run out of device memory while host memory use stay
 frees each batch's buffers as soon as the loss readback confirms the step has finished, and the
 prefetch pipeline frees what it staged when a phase ends. Freeing nulls the buffer pointer, so a
 use-after-free raises on readback instead of returning stale memory.
+
+## Not caught: a host constant converted with a traced element type
+
+The framework cannot see this one. Inside a trace, `T` taken from a traced array's type is
+`Reactant.TracedRNumber{Float32}`, so `T.(host_array)` in `forward` or `loss` builds an array of
+traced scalars rather than a constant. Joining it with a traced array costs inference and tracing
+work that grows with the element count, so the trace slows silently and can overflow the stack: a
+508-element basis built this way overflowed the default 8 MB task stack in a gradient trace, and
+with a larger stack ran for over 40 minutes and 19 GB. Convert host constants with the plain element
+type instead:
+
+```julia
+host_eltype(::Type{T}) where {T} = T
+host_eltype(::Type{Reactant.TracedRNumber{T}}) where {T} = T
+
+w = host_eltype(T).(gaussian_weights(64))   # a Float32 constant, not 64 traced scalars
+```
+
+Scalars such as `T(0.5)` are fine. The `reactantnitro-experiment` skill has the review check.

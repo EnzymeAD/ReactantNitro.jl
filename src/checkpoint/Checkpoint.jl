@@ -1285,14 +1285,15 @@ end
     ReactantNitro.check_logger_compatible(record, logger, path; weights_only = false) -> nothing
 
 Refuse to hand a record's `logger_state` to a logger of another type, naming both types. A record
-with no `logger_state` passes. A record with one and a run with no logger is refused unless
-`weights_only = true`: a weights-only restore continues no logged run, so a checkpoint written with
-a logger can be evaluated or exported without one.
+with no `logger_state` passes. A record with one and a run with no logger is refused. A
+`weights_only = true` restore always passes: it continues no logged run and hands the state to no
+logger, so a checkpoint written with a logger can be evaluated, exported or fine-tuned without one
+or with any other.
 """
 function check_logger_compatible(record, logger, path; weights_only::Bool = false)
-    record.logger_state === nothing && return nothing
+    (weights_only || record.logger_state === nothing) && return nothing
     logger = inner_logger(logger)
-    logger === nothing && !weights_only && error(
+    logger === nothing && error(
         """
         ReactantNitro: the checkpoint at `$path` carries resumption state for a
         `$(record.logger_type)` logger, and this run has no logger.
