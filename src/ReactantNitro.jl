@@ -80,6 +80,7 @@ include("output/Export.jl")           # export to a served bundle
 include("frozen/BatchResize.jl")      # resize a compiled StableHLO module to another batch size
 using .BatchResize: resize_batch, BatchAxis, BatchResizeResult, BatchResizeError
 include("frozen/Programs.jl")         # the programs a checkpoint embeds beside its record
+include("frozen/FrozenFunction.jl")   # `load_function`: a callable from one checkpoint file
 
 # ── Exports: this list is the public surface. Everything not listed here is ─────────
 # internal and may change without a breaking release.
@@ -171,6 +172,8 @@ export export_model, export_provenance, write_export, site_provenance
 
 # Frozen functions: a compiled StableHLO module resized to another batch size without a retrace.
 export resize_batch, BatchAxis, BatchResizeResult, BatchResizeError
+# A checkpoint's embedded eval forward program as a callable, without the model package.
+export load_function, FrozenFunction, frozen_weights
 
 # Visualization. `visualize` and `save_figure` are hooks with no default method; `render` is the
 # driver. The framework ships no plotting backend.
