@@ -22,6 +22,34 @@ ReactantNitro.cache_reset!
 ReactantNitro.check_compile_options
 ```
 
+## Batch resize
+
+These live in the `ReactantNitro.BatchResize` submodule and are exported from `ReactantNitro`. See
+[Batch resize](batch_resize.md).
+
+```@docs
+ReactantNitro.BatchResize.resize_batch
+ReactantNitro.BatchResize.BatchAxis
+ReactantNitro.BatchResize.BatchResizeResult
+ReactantNitro.BatchResize.BatchResizeError
+```
+
+## Embedded programs internals
+
+See [Frozen functions](frozen_functions.md).
+
+```@docs
+ReactantNitro.programs_record
+ReactantNitro.PROGRAM_SLOTS
+ReactantNitro.forward_signature
+ReactantNitro.note_forward_program!
+ReactantNitro.strip_sharding!
+ReactantNitro.serialize_portable
+ReactantNitro.read_programs
+ReactantNitro.program_summary
+ReactantNitro.averaged_programs
+```
+
 ## Export internals
 
 ```@docs

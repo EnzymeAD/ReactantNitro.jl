@@ -115,10 +115,16 @@
     # in a different sense, since an experiment that is never rendered implements neither, and the four
     # required hooks stay four. `render` is a driver rather than a hook.
     const VISUALIZATION = [:visualize, :save_figure, :render]
+    # Frozen functions: a compiled module resized without a retrace, and a checkpoint's embedded
+    # eval forward program as a callable.
+    const FROZEN = [
+        :resize_batch, :BatchAxis, :BatchResizeResult, :BatchResizeError,
+        :load_function, :FrozenFunction, :frozen_weights,
+    ]
 
     const ALL_EXPORTS = vcat(
         CONFIGURATION, HOOKS, ENTRY_POINTS, DATA, OPTIMIZER, CHECKPOINTING, LOGGING,
-        PHASES, DISTRIBUTION, EXPORT, VISUALIZATION
+        PHASES, DISTRIBUTION, EXPORT, VISUALIZATION, FROZEN
     )
 
     @testset "the export surface" begin
