@@ -40,6 +40,7 @@ See [Frozen functions](frozen_functions.md).
 
 ```@docs
 ReactantNitro.programs_record
+ReactantNitro.PROGRAM_SLOTS
 ReactantNitro.forward_signature
 ReactantNitro.note_forward_program!
 ReactantNitro.strip_sharding!
