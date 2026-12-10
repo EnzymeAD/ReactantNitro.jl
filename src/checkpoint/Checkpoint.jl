@@ -478,7 +478,7 @@ function save_checkpoint!(ckpt::Checkpointer, epoch, metrics, snapshot)
         Set(e.file for e in own), Set(e.file for e in others)
     )
     path = joinpath(dir, name)
-    write_record(path, record)
+    write_record(path, record; programs = hasproperty(snapshot, :programs) ? snapshot.programs : nothing)
 
     entry = ManifestEntry(
         (
@@ -581,16 +581,23 @@ same_selection(e, ckpt) =
     e.metric === nothing || (e.metric === ckpt.metric && e.mode === ckpt.mode)
 
 """
-    ReactantNitro.write_record(path, record) -> nothing
+    ReactantNitro.write_record(path, record; programs = nothing) -> nothing
 
 Write `record` to `path` through [`with_io_retry`](@ref): to a temporary file, then renamed into
 place. A reader, including `resume = :auto` in another process, sees the old file or the whole new
 one, never a partial record.
+
+`programs` (see [`programs_record`](@ref)) goes under its own JLD2 key beside `record`, so it is
+read without loading the weights and a reader that only asks for `record` never sees it.
 """
-function write_record(path::AbstractString, record::CheckpointRecord)
+function write_record(path::AbstractString, record::CheckpointRecord; programs = nothing)
     tmp = path * ".tmp"
     with_io_retry() do
-        JLD2.jldsave(tmp; record)
+        if programs === nothing
+            JLD2.jldsave(tmp; record)
+        else
+            JLD2.jldsave(tmp; record, programs)
+        end
         mv(tmp, path; force = true)
     end
     return nothing
@@ -684,8 +691,9 @@ end
 
 Read a checkpoint's metadata without its weights. The fields are `format_version`,
 `framework_version`, `epoch`, `step`, `seed`, `preset`, the logger's `run_id`, `run_url` and
-`logger_type`, `stop_reason`, `anchor_checksum`, and `metrics`, the validation metrics of the epoch
-it was written at.
+`logger_type`, `stop_reason`, `anchor_checksum`, `metrics`, the validation metrics of the epoch
+it was written at, and `program`, one line describing the embedded eval forward program
+([`load_function`](@ref)), or `nothing` for a file written before records embedded one.
 
 ```julia
 i = checkpoint_info("runs/MyExp/epoch-0012-step-116520-mae=0.0253034.jld2")
@@ -711,6 +719,7 @@ function checkpoint_info(path::AbstractString)
         run_id = r.run_id, run_url = r.run_url, logger_type = r.logger_type,
         stop_reason = r.stop_reason, anchor_checksum = r.anchor_checksum,
         metrics = r.metrics, averaged_from = r.averaged_from, has_ema = r.ema !== nothing,
+        program = program_summary(read_programs(path)),
     )
 end
 
@@ -1863,7 +1872,9 @@ The averaged record `weights = run => Average(sel)` would load, returned on the 
 to `save` when one is given. The written file is an ordinary record: `weights = path` loads it,
 and its `averaged_from` field (shown by [`checkpoint_info`](@ref) and recorded in an export's
 provenance) names the files, epochs and weights it averages. It is not added to the manifest, so
-retention never ranks or deletes it. `save` refuses an existing file.
+retention never ranks or deletes it. `save` refuses an existing file. The written file embeds the
+averaged files' forward program when they all carry the same one ([`averaged_programs`](@ref)),
+so [`load_function`](@ref) works on it.
 
 ```julia
 average_checkpoints("runs/MyExp", :latest => Average(Last(10)); save = "runs/MyExp/avg-last10.jld2")
@@ -1877,9 +1888,8 @@ function average_checkpoints(run_dir, src::Pair; checkpointer = Checkpointer(), 
     )
     check_source(src, :weights)
     what = "`average_checkpoints($(repr(String(run_dir))), $(source_repr(src)))`"
-    rec = average_records(
-        checkpointer, resolve_average_source(checkpointer, String(run_dir), run, avg; what)
-    )
+    src = resolve_average_source(checkpointer, String(run_dir), run, avg; what)
+    rec = average_records(checkpointer, src)
     if save !== nothing
         path = String(save)
         endswith(path, ".jld2") || error("ReactantNitro: `save = $(repr(path))` must end in `.jld2`.")
@@ -1888,7 +1898,7 @@ function average_checkpoints(run_dir, src::Pair; checkpointer = Checkpointer(), 
              not overwrite. Remove it or pick another name."
         )
         mkpath(dirname(abspath(path)))
-        write_record(path, rec)
+        write_record(path, rec; programs = averaged_programs(src))
     end
     return rec
 end

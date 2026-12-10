@@ -1326,6 +1326,8 @@ function snapshot(nitro::Nitro)
         derived = nitro.derived,
         early_stop = early_stop_state(nitro.early_stop),
         schedule_state = plateau_state(nitro.schedules),
+        # Written beside the record under its own JLD2 key, not as a record field.
+        programs = programs_record(nitro),
     )
     # A structural walk over leaves, not elements: about a hundred checks per epoch.
     assert_host_record(snap)
@@ -1743,6 +1745,7 @@ function eval_forward(nitro::Nitro, ev, st, b, fwd_router)
         gc_hash = nitro.frozen.graphconst_hash, nitro, serializable = true
     )
     raw = thunk(args...)
+    note_forward_program!(nitro, thunk, args, raw)
     return program_in(raw)
 end
 

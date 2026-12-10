@@ -695,7 +695,7 @@ function _build_nitro(
         false,
         restore_best, nothing,
         record !== nothing && weights_only ? record.averaged_from : nothing,
-        ema, ema_weights, eval_weights
+        ema, ema_weights, eval_weights, Dict{Symbol, Any}()
     )
     training && warn_split_prefixes(watchers(nitro))
     # Two builds from one set of pieces: the text goes to `log_other!` so the record says where

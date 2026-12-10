@@ -229,6 +229,9 @@ mutable struct Nitro
     ema::Any
     ema_weights::Any
     eval_weights::Symbol
+    # The eval forward program as checkpoints embed it: its thunk and argument names from the last
+    # eval compile, and the serialized artifact once a checkpoint has built it. See `programs_record`.
+    frozen_programs::Dict{Symbol, Any}
 end
 
 # ── The accessors, which are reads and which everything downstream is specified in terms of.

@@ -79,6 +79,7 @@ include("output/Visualize.jl")        # rendering
 include("output/Export.jl")           # export to a served bundle
 include("frozen/BatchResize.jl")      # resize a compiled StableHLO module to another batch size
 using .BatchResize: resize_batch, BatchAxis, BatchResizeResult, BatchResizeError
+include("frozen/Programs.jl")         # the programs a checkpoint embeds beside its record
 
 # ── Exports: this list is the public surface. Everything not listed here is ─────────
 # internal and may change without a breaking release.
