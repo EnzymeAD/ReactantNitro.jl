@@ -184,6 +184,8 @@ function build_forward_record(cur, nitro)
     (; arguments, results) = cur.sig
     bytes, version = with_module(text) do mod
         _has_julia_callback(mod) && error(JULIA_CALLBACK_REFUSAL)
+        jit = _jit_compiled_call(mod)
+        jit === nothing || error(jit_compiled_refusal(jit))
         strip_sharding!(mod)
         Reactant.Compiler.run_pass_pipeline!(mod, "strip-debuginfo", "frozen_strip_debuginfo")
         check_signature(mod, arguments, results)
@@ -249,6 +251,38 @@ function _has_julia_callback(op::_IR.Operation)
     return false
 end
 _has_julia_callback(mod::_IR.Module) = any(_has_julia_callback, _IR.body(mod))
+
+# Reactant's final lowering compiles some ops into this process and calls the machine code through
+# `stablehlo.custom_call @enzymexla_compile_cpu` (or `_gpu`, each with a `_with_error` variant),
+# whose `backend_config` is the code's address: LAPACK and BLAS wrappers on CPU (`lu`, `svd`, ...)
+# and lowered kernels. Like a Julia callback, the address means nothing in any other process.
+const JIT_COMPILED_PREFIX = "enzymexla_compile_"
+
+jit_compiled_refusal(target) = "the program calls `$target`, a custom call whose `backend_config` \
+    is the address of code Reactant compiled into the process that traced it (it lowers linear \
+    algebra such as `lu` and `svd` on CPU, and kernels), so no other process can run it."
+
+# The first `enzymexla_compile_*` target under `op`, or `nothing`.
+function _jit_compiled_call(op::_IR.Operation)
+    if _IR.name(op) == "stablehlo.custom_call"
+        t = _IR.getattr(op, "call_target_name")
+        if t !== nothing && _IR.isstring(t) && startswith(String(t), JIT_COMPILED_PREFIX)
+            return String(t)
+        end
+    end
+    for region in op, block in region, inner in block
+        found = _jit_compiled_call(inner)
+        found === nothing || return found
+    end
+    return nothing
+end
+function _jit_compiled_call(mod::_IR.Module)
+    for op in _IR.body(mod)
+        found = _jit_compiled_call(op)
+        found === nothing || return found
+    end
+    return nothing
+end
 
 function _attr_name(na::_API.MlirNamedAttribute)
     s = _API.mlirIdentifierStr(na.name)

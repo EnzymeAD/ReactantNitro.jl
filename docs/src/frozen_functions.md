@@ -52,6 +52,9 @@ it:
 
 - a `stablehlo.custom_call @reactant_julia_callback`, which `Reactant.Ops.julia_callback` emits with
   a function pointer valid only in the process that traced it
+- a `stablehlo.custom_call @enzymexla_compile_cpu` or `@enzymexla_compile_gpu` (or its
+  `_with_error` variant), whose `backend_config` is the address of code Reactant compiled into the
+  tracing process: on CPU, linear algebra such as `lu` and `svd` lowers to one, as do kernels
 - a collective (an `sdy` collective, `stablehlo.all_reduce` and its kin, `partition_id`,
   `replica_id`), whose meaning depends on how the program is partitioned
 - an array the program reads from somewhere a record does not hold, such as the model struct

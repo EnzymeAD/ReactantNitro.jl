@@ -246,8 +246,9 @@ end
 end
 
 @testitem "frozen function: refusals and the sharding strip" setup = [FrozenKit] begin
-    using Test, ReactantNitro
-    using ReactantNitro: build_forward_record, strip_sharding!, with_module, _has_julia_callback
+    using Test, ReactantNitro, Reactant, LinearAlgebra
+    using ReactantNitro: build_forward_record, strip_sharding!, with_module, _has_julia_callback,
+        _jit_compiled_call
 
     callback = """
     module {
@@ -266,6 +267,26 @@ end
     )
     @test_throws "reactant_julia_callback" build_forward_record(cur, nothing)
     @test_throws "valid only in the process that traced it" build_forward_record(cur, nothing)
+
+    for target in ("enzymexla_compile_cpu", "enzymexla_compile_gpu_with_error")
+        jit = """
+        module {
+          func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+            %0 = stablehlo.custom_call @$target(%arg0) {backend_config = "0x7ec941ac4000"} : (tensor<4xf32>) -> tensor<4xf32>
+            return %0 : tensor<4xf32>
+          }
+        }
+        """
+        @test with_module(_jit_compiled_call, jit) == target
+        @test_throws target build_forward_record(merge(cur, (; thunk = (; module_string = jit))), nothing)
+    end
+    @test with_module(_jit_compiled_call, replace(callback, "reactant_julia_callback" => "other_target")) === nothing
+
+    # What Reactant actually emits: on CPU, `lu` lowers to an `enzymexla_compile_cpu` call.
+    lu_factors(A) = LinearAlgebra.lu(A).factors
+    A = Reactant.to_rarray(rand(Float32, 4, 4) + 4 * LinearAlgebra.I)
+    thunk = ReactantNitro.compile_with_context(lu_factors, (A,); phase = :eval, serializable = true)
+    @test startswith(with_module(_jit_compiled_call, thunk.module_string), "enzymexla_compile_")
 
     sharded = """
     module attributes {mhlo.num_partitions = 2 : i64, mhlo.num_replicas = 1 : i64} {
