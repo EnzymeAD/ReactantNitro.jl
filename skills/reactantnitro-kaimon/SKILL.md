@@ -3,12 +3,12 @@ name: reactantnitro-kaimon
 description: >
   Drive ReactantNitro runs from a Kaimon-hosted session: the `nitro_*` GateTools the
   KaimonGate extension registers (train, validate, evaluate, predict, export, runs,
-  status, stop), when the tools appear, why every tool returns immediately and the run
-  runs in the background, how to name an experiment and split run knobs from experiment
-  fields, and how the tools map to the framework verbs `train!`, `validate`, `evaluate`,
-  `predict`, and `export_model`. Invoke whenever a session is hosted by Kaimon, when a
-  workflow says "train the model", or when writing a harness-specific skill that will
-  assume the tool surface.
+  status, wait, stop), when the tools appear, why launching tools return immediately and
+  the run runs in the background, how `nitro_wait` blocks on a run safely, how to name an
+  experiment and split run knobs from experiment fields, and how the tools map to the
+  framework verbs `train!`, `validate`, `evaluate`, `predict`, and `export_model`. Invoke
+  whenever a session is hosted by Kaimon, when a workflow says "train the model", or when
+  writing a harness-specific skill that will assume the tool surface.
 ---
 
 # Driving runs from a Kaimon-hosted session
@@ -45,21 +45,34 @@ Base.get_extension(ReactantNitro, :ReactantNitroKaimonGateExt).reinstall_kaimon_
 
 ## Why every tool returns immediately
 
-Kaimon's agent-side tool calls carry a hard deadline, and its eval path fails after ten minutes
-without output. A training run lasts hours. So **no tool call blocks until the work finishes**.
-Every launching tool does the same two things:
+Kaimon fails a session tool call after five minutes without output, and its eval path fails after
+ten minutes. A training run lasts hours. So **no launching tool blocks until the work finishes**.
+Every launching tool starts the work on a background task in the session and returns a run id
+immediately.
 
-1. Starts the work on a background task in the session and returns a run id immediately.
-2. Lets the agent poll `nitro_status` or `nitro_runs`, each a fast call, until the run
-   completes.
+**`nitro_wait` is the deliberate exception, and it is how to wait.** It blocks until the run
+reaches the point you name, then returns the run's `nitro_status` report under a line saying why
+the wait ended:
 
-A workflow that "waits for training" is a poll loop, not a blocking call in the session. The poll
-is cheap; the run is unaffected by the caller. This is the whole of the timeout workaround. For CODE
-that waits, `ReactantNitro.run_state(run_id)` is the same information as a NamedTuple (`status`,
+```julia
+nitro_wait(run_id="a1b2c3d4")                 # until the run is no longer running (the default)
+nitro_wait(run_id="a1b2c3d4", until="epoch")  # until the next epoch is validated and checkpointed
+nitro_wait(run_id="a1b2c3d4", until="phase")  # until the phase changes
+```
+
+It is safe for two reasons. It sends a progress line about every 30 seconds
+(`epoch 7/40 step 1200 loss 0.031 (TrainStepping)`), and Kaimon's limit is on silence, so the call
+stays alive for as long as the run takes. And it only reads the run: it never stops, changes or
+slows it, and holds the registry lock only to copy a few fields. A cancelled wait returns at once
+and the run continues; stopping is `nitro_stop`'s job. An unknown id is an error, and a run that has
+already finished returns at once. Claude Code moves an MCP call that runs past two minutes into the
+background and wakes the agent when it returns, so one `nitro_wait` replaces a poll loop and a
+watcher.
+
+For a quick look without waiting, `nitro_status` and `nitro_runs` are fast calls. For CODE that
+waits, `ReactantNitro.run_state(run_id)` is the same information as a NamedTuple (`status`,
 `phase`, `epoch`, `step`, `loss`, `val_metrics`, ...), so a predicate reads
-`run_state(id).status !== :running` rather than a regex over `nitro_status` text. A harness that can
-poll on the agent's behalf should build its wait on that: a downstream harness whose wait reads
-`run_state` gives the agent one turn back instead of one turn per poll.
+`run_state(id).status !== :running` rather than a regex over `nitro_status` text.
 
 **Do not "simplify" the extension's `@async`.** The gate dispatches every tool handler on a
 default-pool thread, so the `@async` in `_launch_run!` already runs the run off the interactive
@@ -80,6 +93,7 @@ and runs inline rather than double-spawning. The `@async` is also what lets the 
 | `nitro_export` | Export a trained model to a bundle backend |
 | `nitro_runs` | List the session's runs |
 | `nitro_status` | Report one run in detail |
+| `nitro_wait` | Block until a run finishes, completes an epoch, or changes phase |
 | `nitro_stop` | Request a graceful stop of one run |
 
 ### Configuring the accelerator first
@@ -155,9 +169,10 @@ single-device CPU trace, so a fresh construction from `experiment` forces `n_dev
 
 `nitro_status` reports the current phase, epoch and step while running, the latest train loss
 and validation metrics, the run directory, the result summary on completion, or the error text
-on failure. The loss and metrics come from a recording logger the tools install for each run,
-which also tees to the experiment's own logger, so a hosted tracker keeps receiving what it always
-received.
+on failure. A finished train run also shows its `stop_reason` and selected checkpoint path.
+`nitro_wait` returns the same report. The loss and metrics come from a recording logger the tools
+install for each run, which also tees to the experiment's own logger, so a hosted tracker keeps
+receiving what it always received.
 
 **Every launch kind drives the phase monitor.** Export runs report `ExportCompiling` while the
 trace is in flight (the framework publishes it around the backend call), and a predict run
@@ -203,9 +218,8 @@ Each tool is the tool form of a framework verb, with the same semantics and the 
 **A harness-specific skill may say "train the model" and assume this mechanism.** The agent
 reads the run into a session, ensures `using ReactantNitro` has run, launches with
 `nitro_train` (naming the experiment and passing run knobs and `overrides`), waits until the run
-completes (a harness wait built on `run_state` where the host provides one, a `nitro_status` poll
-about a minute apart where it does not), reads the result and the checkpoint path, and uses
-`nitro_stop` when the workflow asks for an early stop. The same pattern covers validation,
+completes with `nitro_wait`, reads the result and the checkpoint path from what it returns, and
+uses `nitro_stop` when the workflow asks for an early stop. The same pattern covers validation,
 evaluation, prediction, and export: launch, wait, read the result.
 
 ## What the tools do not do

@@ -23,10 +23,16 @@ registers them again; it also starts a gate if none is running.
 
 A Kaimon session tool call fails after five minutes of continuous silence and after one hour in
 any case (`KAIMON_SESSION_TOOL_TIMEOUT` and `KAIMON_SESSION_TOOL_MAX` change both), and its eval
-path has a ten-minute hard timeout. A training run lasts hours. So **no tool call blocks until the work
-finishes**. Every launching tool starts the work on a background task in the session and returns a
-run id immediately; the agent then polls `nitro_status` or `nitro_runs`, both fast calls, until the
-run completes. `nitro_runs()` lists every run the session knows about:
+path has a ten-minute hard timeout. A training run lasts hours. So **no launching tool blocks until
+the work finishes**. Every launching tool starts the work on a background task in the session and
+returns a run id immediately.
+
+To wait, call `nitro_wait`. It blocks until the run is done (the default), until the next epoch is
+validated and checkpointed (`until="epoch"`), or until the phase changes (`until="phase"`), then
+returns the `nitro_status` report. It sends a progress line about every 30 seconds, so the
+silence limit never fires, and it only reads the run: a cancelled wait returns and the run
+continues. `nitro_status` and `nitro_runs` are fast calls for a look without waiting.
+`nitro_runs()` lists every run the session knows about:
 
 ```
 a1b2c3d4  kind=train  status=completed  phase=Repl  epoch=40  step=1600  loss=0.021
@@ -48,6 +54,7 @@ after a restart, launch it again with `resume = "auto"`, which finds the latest 
 | `nitro_export` | Export a trained model to a bundle backend |
 | `nitro_runs` | List the session's runs |
 | `nitro_status` | Report one run in detail |
+| `nitro_wait` | Block until a run finishes, completes an epoch, or changes phase |
 | `nitro_logger` | Report a run's logger type and key parameters |
 | `nitro_stop` | Request a graceful stop of one run |
 
@@ -142,10 +149,11 @@ restored, but without one `derive` runs, and a `derive` that reads the data need
 
 `nitro_status` reports the current phase, epoch and step while running, the latest train loss
 and validation metrics, the run directory, the result summary on completion, or the error text
-on failure. Every launch kind drives the phase monitor: an export run reports
-`ExportCompiling` while the trace is in flight (the framework publishes it around the backend
-call), a predict run reports `EvalCompiling` when its `forward` has to compile, and a completed
-run's phase reads `Repl`. The loss and metrics come from a recording logger the tools install
+on failure; a finished train run also shows its `stop_reason` and selected checkpoint path.
+`nitro_wait` returns the same report. Every launch kind drives the phase monitor: an export run
+reports `ExportCompiling` while the trace is in flight (the framework publishes it around the
+backend call), a predict run reports `EvalCompiling` when its `forward` has to compile, and a
+completed run's phase reads `Repl`. The loss and metrics come from a recording logger the tools install
 for each run, which forwards every call to the experiment's own logger, resumption state
 included, so a resume with or without the tools continues the same logged run. A run that names no logger
 gets the JSON default, which writes `metrics.jsonl` into the run's directory. `nitro_status` also

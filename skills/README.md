@@ -77,7 +77,7 @@ These skills teach the framework, not a workflow or a harness. **None of them as
 Kaimon session exists, and none of them assumes it does not.** `reactantnitro-kaimon` teaches
 the tool form of the framework verbs for the harnesses that host one, and a harness-specific
 skill downstream (a private package layering workflows on top) may then say "train the model"
-and rely on the agent knowing the mechanism: launch with `nitro_train`, poll `nitro_status`,
+and rely on the agent knowing the mechanism: launch with `nitro_train`, wait with `nitro_wait`,
 stop with `nitro_stop`. The general surface stays here so every ReactantNitro user benefits; a
 downstream skill adds only the workflow.
 
