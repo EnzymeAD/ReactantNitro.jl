@@ -260,11 +260,20 @@
         @test dat["is_kwarg"] == true
         @test dat["type_meta"]["kind"] == "string"
         @test occursin("builds no data by default", xmeta["description"])
-        # `nitro_wait` shows the agent `run_id` and `until` only; the test cadence stays internal.
+        # `nitro_wait` shows the agent `run_id`, `until` and `timeout_s`; the test cadence stays
+        # internal. It declares a silence budget longer than its longest wait.
         wmeta = KaimonGate._reflect_tool(
             only(t for t in EXT._build_tools() if t.name == "nitro_wait")
         )
-        @test sort([a["name"] for a in wmeta["arguments"]]) == ["run_id", "until"]
+        @test sort([a["name"] for a in wmeta["arguments"]]) == ["run_id", "timeout_s", "until"]
+        @test wmeta["timeout_ms"] == EXT.WAIT_GATE_TIMEOUT_MS > EXT.WAIT_MAX_S * 1000
+        tmo = only(a for a in wmeta["arguments"] if a["name"] == "timeout_s")
+        @test tmo["required"] == false
+        # Only `nitro_wait` lifts Kaimon's budget; every other tool keeps the global one.
+        @test all(
+            !haskey(KaimonGate._reflect_tool(t), "timeout_ms")
+                for t in EXT._build_tools() if t.name != "nitro_wait"
+        )
         @test only(a for a in wmeta["arguments"] if a["name"] == "run_id")["required"] == true
         unt = only(a for a in wmeta["arguments"] if a["name"] == "until")
         @test unt["required"] == false && unt["type_meta"]["kind"] == "string"
@@ -912,6 +921,15 @@
         s = fake_run("zw000001"; status = :completed)
         s.result = "completed: fake"
         @test_throws ErrorException EXT.nitro_wait(s.id; until = "forever")
+        for t in (0, -5, EXT.WAIT_MAX_S + 1)
+            err = try
+                EXT.nitro_wait(s.id; timeout_s = t)
+                ""
+            catch e
+                sprint(showerror, e)
+            end
+            @test occursin("call `nitro_wait` again", err)
+        end
         for until in ("done", "epoch", "phase")
             out = ""
             t = @elapsed out = EXT.nitro_wait(s.id; until)
@@ -953,6 +971,27 @@
         later(s -> (s.status = :failed; s.error = "boom"), s)
         out = EXT._wait_run(s.id, "epoch"; quiet...)
         @test startswith(out, "wait ended: the run is failed.") && occursin("error: boom", out)
+    end
+
+    @testset "nitro_wait: a timed-out wait says so and leaves the run alone" begin
+        s = fake_run("zw000030")
+        t = @elapsed out = EXT._wait_run(
+            s.id, "done"; timeout_s = 0.2, interval_s = 0.02, poll_s = 0.01,
+            progress = _ -> nothing, cancelled = () -> false,
+        )
+        @test 0.2 <= t < 5
+        @test startswith(out, "wait timed out after 0.2 s; run zw000030 is still running.")
+        @test occursin("Call `nitro_wait` again", out)
+        @test occursin(EXT.nitro_status(s.id), out)
+        @test s.status === :running
+        # A condition met before the deadline wins.
+        s = fake_run("zw000031")
+        later(s -> (s.status = :completed), s; delay = 0.05)
+        out = EXT._wait_run(
+            s.id, "done"; timeout_s = 5, interval_s = 0.02, poll_s = 0.01,
+            progress = _ -> nothing, cancelled = () -> false,
+        )
+        @test startswith(out, "wait ended: the run is completed.")
     end
 
     @testset "nitro_wait: a cancelled wait returns and leaves the run alone" begin

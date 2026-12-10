@@ -45,8 +45,8 @@ Base.get_extension(ReactantNitro, :ReactantNitroKaimonGateExt).reinstall_kaimon_
 
 ## Why every tool returns immediately
 
-Kaimon fails a session tool call after five minutes without output, and its eval path fails after
-ten minutes. A training run lasts hours. So **no launching tool blocks until the work finishes**.
+Kaimon fails a session tool call after five minutes without output (unless the tool declares a
+longer budget, as `nitro_wait` does), and its eval path fails after ten minutes. A training run lasts hours. So **no launching tool blocks until the work finishes**.
 Every launching tool starts the work on a background task in the session and returns a run id
 immediately.
 
@@ -58,12 +58,26 @@ the wait ended:
 nitro_wait(run_id="a1b2c3d4")                 # until the run is no longer running (the default)
 nitro_wait(run_id="a1b2c3d4", until="epoch")  # until the next epoch is validated and checkpointed
 nitro_wait(run_id="a1b2c3d4", until="phase")  # until the phase changes
+nitro_wait(run_id="a1b2c3d4", timeout_s=600)  # the same, but give up after ten minutes
 ```
 
+One call waits at most a day (`timeout_s`, default and maximum 86400); a run that outlasts it takes
+several calls. The first line of the reply says why the wait ended, and each has one next step:
+
+| First line | Means | Next |
+|---|---|---|
+| `wait ended: ...` | The run reached the point, or ended | Read the report below the line |
+| `wait timed out after N s; run X is still running.` | `timeout_s` passed | Call `nitro_wait` again to keep waiting |
+| `wait cancelled; run X continues.` | The call was cancelled (Escape) | Nothing happened to the run; wait again when ready |
+| A Kaimon error naming `nitro_wait` (`timed out after ...s with no output`, `exceeded the absolute ceiling`) | The gate process sent nothing for over a day: it is frozen or wedged, not the run finishing | `nitro_status`; if that also hangs, the session needs a restart |
+| `Session disconnected during tool call` | The gate process exited or restarted | The run registry went with it; `nitro_runs` shows what is left, and checkpoints are on disk |
+
 It is safe for two reasons. It sends a progress line about every 30 seconds
-(`epoch 7/40 step 1200 loss 0.031 (TrainStepping)`), and Kaimon's limit is on silence, so the call
-stays alive for as long as the run takes. And it only reads the run: it never stops, changes or
-slows it, and holds the registry lock only to copy a few fields. A cancelled wait returns at once
+(`epoch 7/40 step 1200 loss 0.031 (TrainStepping)`) and declares a silence budget of a day plus an
+hour, so Kaimon keeps the call alive even while a long XLA compile holds up the progress lines (a GC
+request waits for the compile's ccall to return, and every thread stops meanwhile). And it only
+reads the run: it never stops, changes or slows it, and holds the registry lock only to copy a few
+fields. A cancelled wait returns at once
 and the run continues; stopping is `nitro_stop`'s job. An unknown id is an error, and a run that has
 already finished returns at once. Claude Code moves an MCP call that runs past two minutes into the
 background and wakes the agent when it returns, so one `nitro_wait` replaces a poll loop and a

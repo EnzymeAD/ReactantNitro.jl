@@ -29,8 +29,11 @@ returns a run id immediately.
 
 To wait, call `nitro_wait`. It blocks until the run is done (the default), until the next epoch is
 validated and checkpointed (`until="epoch"`), or until the phase changes (`until="phase"`), then
-returns the `nitro_status` report. It sends a progress line about every 30 seconds, so the
-silence limit never fires, and it only reads the run: a cancelled wait returns and the run
+returns the `nitro_status` report under a line saying why the wait ended. `timeout_s` caps one call
+at up to a day (the default); a longer run takes several calls, and a timed-out wait says
+`wait timed out after N s; run X is still running.` It sends a progress line about every 30
+seconds and declares a silence budget of a day plus an hour, so a long compile that holds up the
+progress lines does not end it. It only reads the run: a cancelled wait returns and the run
 continues. `nitro_status` and `nitro_runs` are fast calls for a look without waiting.
 `nitro_runs()` lists every run the session knows about:
 

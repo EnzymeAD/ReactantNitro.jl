@@ -6,8 +6,8 @@
 # `src/` knows it exists.
 #
 # Runs are background tasks because Kaimon's tool calls carry a hard deadline of minutes and a
-# training run lasts hours: every tool starts the work and returns a run id, and the agent polls
-# `nitro_status` or blocks in `nitro_wait`, which keeps its own call alive with progress frames.
+# training run lasts hours: every tool starts the work and returns a run id, and the agent blocks in
+# `nitro_wait`, which keeps its own call alive with progress frames, or looks with `nitro_status`.
 # The registry does not survive a session restart; checkpoints are the restart story. KaimonGate's
 # `serve(tools = [...])` REPLACES a gate's tool list, so the extension registers on load and
 # retries for a short window to cover the race with the host's own `serve` at session boot;
@@ -792,8 +792,7 @@ function nitro_train(
         _train_task(state, experiment, overrides, kwargs, preset)
     end
     return "started run $(state.id) (kind=train, experiment=$(experiment)). Wait with \
-            `nitro_wait(run_id=\"$(state.id)\")` or poll `nitro_status(run_id=\"$(state.id)\")`; \
-            stop with `nitro_stop(run_id=\"$(state.id)\")`."
+            `nitro_wait(run_id=\"$(state.id)\")`; stop with `nitro_stop(run_id=\"$(state.id)\")`."
 end
 
 """
@@ -803,7 +802,7 @@ Run the `val` split in the background and return the run id immediately. Pass ex
 `run_id` (a finished run in this session, whose `Nitro` is reused) or `experiment` (a type name;
 `weights` loads trained weights from a path or a source such as `"latest => best"` or
 `"<run id> => best"`, as for `nitro_train`). The other typed keywords are run settings for the
-`experiment` construction; `overrides` has `nitro_train`'s format. Poll `nitro_status(run_id=...)`
+`experiment` construction; `overrides` has `nitro_train`'s format. Wait with `nitro_wait(run_id=...)`
 for the finalized metrics.
 """
 function nitro_validate(
@@ -836,7 +835,7 @@ function nitro_validate(
         nitro = _target_nitro(state, run_id, experiment, w, overrides, kwargs, preset)
         _eval_task(state, nitro, :val)
     end
-    return "started run $(state.id) (kind=validate). Poll `nitro_status(run_id=\"$(state.id)\")`."
+    return "started run $(state.id) (kind=validate). Wait with `nitro_wait(run_id=\"$(state.id)\")`."
 end
 
 """
@@ -844,7 +843,7 @@ end
 
 Run one split (default `"test"`) in the background and return the run id immediately. Otherwise
 the same as `nitro_validate`: pass `run_id` or `experiment` (plus `weights` for trained weights),
-and poll `nitro_status(run_id=...)` for the metrics.
+and wait with `nitro_wait(run_id=...)` for the metrics.
 
 ```julia
 nitro_evaluate(run_id="a1b2c3d4")
@@ -883,8 +882,8 @@ function nitro_evaluate(
         nitro = _target_nitro(state, run_id, experiment, w, overrides, kwargs, preset)
         _eval_task(state, nitro, Symbol(split))
     end
-    return "started run $(state.id) (kind=evaluate, split=$split). Poll \
-            `nitro_status(run_id=\"$(state.id)\")`."
+    return "started run $(state.id) (kind=evaluate, split=$split). Wait with \
+            `nitro_wait(run_id=\"$(state.id)\")`."
 end
 
 """
@@ -930,7 +929,7 @@ function nitro_predict(
         nitro = _target_nitro(state, run_id, experiment, w, overrides, kwargs, preset)
         _predict_task(state, nitro, inputs)
     end
-    return "started run $(state.id) (kind=predict). Poll `nitro_status(run_id=\"$(state.id)\")`."
+    return "started run $(state.id) (kind=predict). Wait with `nitro_wait(run_id=\"$(state.id)\")`."
 end
 
 """
@@ -1030,7 +1029,7 @@ function nitro_export(
             finish && _finish_export_nitro!(nitro)
         end
     end
-    return "started run $(state.id) (kind=export). Poll `nitro_status(run_id=\"$(state.id)\")`."
+    return "started run $(state.id) (kind=export). Wait with `nitro_wait(run_id=\"$(state.id)\")`."
 end
 
 # Publish `Done` on a `Nitro` that exists only for an export, so its Terminal monitors run and its
@@ -1109,7 +1108,7 @@ function _require_run(run_id::AbstractString)
 end
 
 """
-    nitro_wait(run_id; until="done") -> String
+    nitro_wait(run_id; until="done", timeout_s=86400) -> String
 
 Block until a run reaches a point, then report it as `nitro_status` does, after a first line saying
 why the wait ended. Use it instead of polling `nitro_status`. `until` is:
@@ -1119,37 +1118,58 @@ why the wait ended. Use it instead of polling `nitro_status`. `until` is:
   with no epochs, such as an evaluation, waits until it is done.
 - `"phase"`: the run's phase changes.
 
-Any `until` also returns when the run ends. The call sends a progress line about every 30 seconds
-(`epoch 7/40 step 1200 loss 0.031 (TrainStepping)`), which keeps it alive however long the run
-takes. Waiting only reads the run: it never stops, changes or slows it. A cancelled wait returns
-and the run continues; `nitro_stop` is how to stop a run.
+Any `until` also returns when the run ends. `timeout_s` caps the wait, at most 86400 (one day, the
+default); a run that outlasts it takes several calls. The first line says why the wait ended:
+
+- `wait ended: ...`: the run reached the point (`the run is completed.`, `epoch 3 completed.`,
+  `phase changed from A to B.`)
+- `wait timed out after N s; run X is still running.`: call `nitro_wait` again to keep waiting
+- `wait cancelled; run X continues.`: the call was cancelled; the run is untouched
+
+The call sends a progress line about every 30 seconds (`epoch 7/40 step 1200 loss 0.031
+(TrainStepping)`), and the tool declares a silence budget one hour longer than the longest wait,
+so Kaimon keeps it alive even when a long compile holds up the progress lines. Waiting only reads
+the run: it never stops, changes or slows it; `nitro_stop` is how to stop a run.
 
 ```julia
-nitro_wait(run_id="a1b2c3d4")                 # until the run finishes
-nitro_wait(run_id="a1b2c3d4", until="epoch")  # until the next epoch is checkpointed
+nitro_wait(run_id="a1b2c3d4")                                # until the run finishes, up to a day
+nitro_wait(run_id="a1b2c3d4", until="epoch")                 # until the next epoch is checkpointed
+nitro_wait(run_id="a1b2c3d4", until="epoch", timeout_s=600)  # or ten minutes, whichever is first
 ```
 """
-function nitro_wait(run_id::AbstractString; until::String = "done")
-    return _wait_run(run_id, until)
+function nitro_wait(
+        run_id::AbstractString; until::String = "done", timeout_s::Int = WAIT_MAX_S,
+    )
+    return _wait_run(run_id, until; timeout_s)
 end
 
 const WAIT_UNTIL = ("done", "epoch", "phase")
-const WAIT_PROGRESS_S = 30.0    # well under Kaimon's 300 s silence limit
+const WAIT_PROGRESS_S = 30.0
+const WAIT_MAX_S = 86_400
+# Declared to Kaimon as the call's silence budget, which also lifts its ceiling. One hour more than
+# the longest wait, so the wait always ends with its own message, never Kaimon's: a long XLA compile
+# can stop the progress lines for minutes (a GC request waits for the compile's ccall to return).
+const WAIT_GATE_TIMEOUT_MS = (WAIT_MAX_S + 3600) * 1000
 
 # The loop runs in the handler's own task: `progress` and `is_cancelled` find the call through
 # task-local storage, which a spawned task does not inherit. `poll_s` is how quickly a met
 # condition returns; `interval_s` is how often a progress line goes out.
 function _wait_run(
         run_id::AbstractString, until::AbstractString;
-        interval_s::Real = WAIT_PROGRESS_S, poll_s::Real = 1.0,
+        timeout_s::Real = WAIT_MAX_S, interval_s::Real = WAIT_PROGRESS_S, poll_s::Real = 1.0,
         progress = KaimonGate.progress, cancelled = KaimonGate.is_cancelled,
     )
     until in WAIT_UNTIL || error(
         "ReactantNitro ReactantNitroKaimonGateExt: `until` is \"done\", \"epoch\" or \"phase\"; \
          got `$(repr(until))`."
     )
+    0 < timeout_s <= WAIT_MAX_S || error(
+        "ReactantNitro ReactantNitroKaimonGateExt: `timeout_s` is between 1 and $(WAIT_MAX_S) \
+         (one day); got $(timeout_s). To wait longer, call `nitro_wait` again when it returns."
+    )
     state = _require_run(run_id)
     start = _wait_snapshot(state)
+    deadline = time() + timeout_s
     next_progress = 0.0
     while true
         now = _wait_snapshot(state)
@@ -1157,14 +1177,19 @@ function _wait_run(
         reason === nothing || return reason * "\n" * _status_text(state)
         cancelled() && return "wait cancelled; run $(state.id) continues. Call `nitro_wait` \
             again to resume waiting.\n" * _status_text(state)
+        time() >= deadline && return "wait timed out after $(_seconds(timeout_s)) s; run \
+            $(state.id) is still running. Call `nitro_wait` again to keep waiting.\n" *
+            _status_text(state)
         if time() >= next_progress
             progress(now.line)
             next_progress = time() + interval_s
         end
-        sleep(min(poll_s, interval_s))
+        sleep(min(poll_s, interval_s, max(deadline - time(), 0.0)))
     end
     return
 end
+
+_seconds(t) = isinteger(t) ? string(Int(t)) : string(t)
 
 # One read under the registry lock, held only for the copy: the run's logger and monitor take the
 # same lock every step.
@@ -1278,7 +1303,7 @@ function nitro_stop(run_id::AbstractString)
     )
     ReactantNitro.request_stop!(state.nitro)
     return "stop requested for run $(run_id); it stops at the next step boundary, then validates \
-            and checkpoints before exiting. Poll `nitro_status(run_id=\"$(run_id)\")`."
+            and checkpoints before exiting. Wait with `nitro_wait(run_id=\"$(run_id)\")`."
 end
 
 """
@@ -1320,7 +1345,7 @@ function _build_tools()
         KaimonGate.GateTool("nitro_export", nitro_export),
         KaimonGate.GateTool("nitro_runs", nitro_runs),
         KaimonGate.GateTool("nitro_status", nitro_status),
-        KaimonGate.GateTool("nitro_wait", nitro_wait),
+        KaimonGate.GateTool("nitro_wait", nitro_wait; timeout_ms = WAIT_GATE_TIMEOUT_MS),
         KaimonGate.GateTool("nitro_logger", nitro_logger),
         KaimonGate.GateTool("nitro_stop", nitro_stop),
     ]
