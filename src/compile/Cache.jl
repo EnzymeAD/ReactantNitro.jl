@@ -283,11 +283,15 @@ program is stale.
 A miss publishes the `Compiling` phase before the blocking call and restores the previous phase
 after it; a hit publishes nothing. A compile that throws is wrapped by
 [`compile_with_context`](@ref) and leaves the phase where it is.
+
+`serializable = true` keeps the module text on the thunk (`thunk.module_string`). It is not part of
+the key: a call site passes it always or never, so the key never splits on it.
 """
 function compile_cached(
         f, ev, args...; phase = nothing, baked = (), worlds = nothing,
         model = Any, ps = Any, st = Any, chains = (), nitro = nothing,
-        gc_hash = nitro === nothing ? nothing : nitro.frozen.graphconst_hash
+        gc_hash = nitro === nothing ? nothing : nitro.frozen.graphconst_hash,
+        serializable::Bool = false
     )
     w = worlds === nothing ? hook_worlds(ev; model, ps, st, chains) : worlds
     key = cache_key(f, ev, args, baked, w; gc_hash)
@@ -323,7 +327,7 @@ function compile_cached(
     # With precise invalidation on, the trace itself records every specialization it went through
     # (see `TraceHook`); otherwise, or if recording disabled itself, `rec` is `nothing`.
     thunk, rec = TraceHook.with_trace_recording() do
-        compile_with_context(f, args; phase, compile_options = copts)
+        compile_with_context(f, args; phase, compile_options = copts, serializable)
     end
     resume_phase === nothing || set_phase!(nitro, resume_phase)
     # Capture the dependency closure for the world-closure guard. A failed capture leaves the entry
@@ -346,17 +350,21 @@ function compile_cached(
 end
 
 """
-    ReactantNitro.compile_with_context(f, args; phase, compile_options = (;)) -> thunk
+    ReactantNitro.compile_with_context(f, args; phase, compile_options = (;), serializable = false) -> thunk
 
 An XLA compile failure surfaces as an enormous MLIR dump with no context, so every compile is
 wrapped in a handler that names the phase, the function, and the argument shapes before
 rethrowing, and truncates the dump to a bounded prefix with a pointer to the full text on disk.
 `compile_options` is the handle's, as `ReactantNitro.check_compile_options` normalized it: Reactant's
-compile keywords as a `NamedTuple`.
+compile keywords as a `NamedTuple`. `serializable` is Reactant's keyword: the thunk keeps the module
+text it compiled, printed before XLA, at no cost to the executable.
 """
-function compile_with_context(f, args; phase = nothing, compile_options = (;))
+function compile_with_context(
+        f, args; phase = nothing, compile_options = (;), serializable::Bool = false
+    )
     try
-        return Reactant.Compiler.compile(f, args; compile_options...)
+        s = serializable || get(compile_options, :serializable, false)
+        return Reactant.Compiler.compile(f, args; compile_options..., serializable = s)
     catch err
         io = IOBuffer()
         showerror(io, err)

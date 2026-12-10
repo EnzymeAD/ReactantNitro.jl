@@ -1725,23 +1725,25 @@ end
 
 Compile or reuse [`fwd_program`](@ref) and call it, for both `predict` and the eval loop. The batch
 is narrowed to `forward`'s fields, so a batch without labels hits the same cache entry.
+
+The program is compiled with `serializable = true`, always, so its module text stays on the thunk
+for checkpoints to embed, and the cache never splits on it.
 """
 function eval_forward(nitro::Nitro, ev, st, b, fwd_router)
     bf = NamedTuple{keys(fwd_router)}(b)
+    args = (
+        ev, nitro.model, eval_ps(nitro), st, bf, fwd_router,
+        hook_fn(hook_fns(nitro.routing), :forward, forward),
+    )
     # Frozen against an eval-mode `st`, which every caller passes. The handle-local memo means a
     # hit never reaches the phase machinery, so only the first compile publishes `EvalCompiling`.
     thunk = compile_cached(
-        fwd_program, ev, ev, nitro.model, eval_ps(nitro), st, bf, fwd_router,
-        hook_fn(hook_fns(nitro.routing), :forward, forward);
+        fwd_program, ev, args...;
         phase = EvalCompiling(), worlds = nitro.frozen.worlds_eval,
-        gc_hash = nitro.frozen.graphconst_hash, nitro
+        gc_hash = nitro.frozen.graphconst_hash, nitro, serializable = true
     )
-    return program_in(
-        thunk(
-            ev, nitro.model, eval_ps(nitro), st, bf, fwd_router,
-            hook_fn(hook_fns(nitro.routing), :forward, forward)
-        )
-    )
+    raw = thunk(args...)
+    return program_in(raw)
 end
 
 """
