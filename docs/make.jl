@@ -78,6 +78,7 @@ makedocs(;
             "Recompilation" => "recompilation.md",
             "Compile options" => "compile_options.md",
             "Export" => "export.md",
+            "Batch resize" => "batch_resize.md",
         ],
         "API" => "api.md",
     ],

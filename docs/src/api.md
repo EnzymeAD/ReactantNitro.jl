@@ -22,6 +22,18 @@ ReactantNitro.cache_reset!
 ReactantNitro.check_compile_options
 ```
 
+## Batch resize
+
+These live in the `ReactantNitro.BatchResize` submodule and are exported from `ReactantNitro`. See
+[Batch resize](batch_resize.md).
+
+```@docs
+ReactantNitro.BatchResize.resize_batch
+ReactantNitro.BatchResize.BatchAxis
+ReactantNitro.BatchResize.BatchResizeResult
+ReactantNitro.BatchResize.BatchResizeError
+```
+
 ## Export internals
 
 ```@docs
