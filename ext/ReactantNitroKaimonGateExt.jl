@@ -7,11 +7,11 @@
 #
 # Runs are background tasks because Kaimon's tool calls carry a hard deadline of minutes and a
 # training run lasts hours: every tool starts the work and returns a run id, and the agent polls
-# `nitro_status`. The registry does not survive a session restart; checkpoints are the restart
-# story. KaimonGate's `serve(tools = [...])` REPLACES a gate's tool list, so the extension
-# registers on load and retries for a short window to cover the race with the host's own `serve`
-# at session boot; `reinstall_kaimon_tools()` is the manual hammer. Outside a gate the extension
-# is a no-op.
+# `nitro_status` or blocks in `nitro_wait`, which keeps its own call alive with progress frames.
+# The registry does not survive a session restart; checkpoints are the restart story. KaimonGate's
+# `serve(tools = [...])` REPLACES a gate's tool list, so the extension registers on load and
+# retries for a short window to cover the race with the host's own `serve` at session boot;
+# `reinstall_kaimon_tools()` is the manual hammer. Outside a gate the extension is a no-op.
 
 module ReactantNitroKaimonGateExt
 
@@ -31,8 +31,10 @@ mutable struct RunState
     experiment::String
     status::Symbol          # :running, :completed, :failed
     phase::String           # latest phase name, e.g. "TrainStepping"; "" before the first
+    phase_changes::Int      # transitions seen, so `nitro_wait` cannot miss a quick A -> B -> A
     step::Union{Int, Nothing}
     epoch::Union{Int, Nothing}
+    epoch_done::Union{Int, Nothing}  # the last epoch whose checkpoint finished
     loss::Union{Float64, Nothing}
     train_metrics::Any      # latest "train"-context metrics NamedTuple, or nothing
     val_metrics::Any        # latest "validate"-context metrics NamedTuple, or nothing
@@ -47,7 +49,7 @@ end
 
 function RunState(id::String, kind::Symbol, experiment::String)
     return RunState(
-        id, kind, experiment, :running, "", nothing, nothing, nothing,
+        id, kind, experiment, :running, "", 0, nothing, nothing, nothing, nothing,
         nothing, nothing, nothing, nothing, nothing, nothing, nothing, time(), nothing,
     )
 end
@@ -467,7 +469,12 @@ end
 function _attach_monitor!(state::RunState, nitro::Nitro)
     f = function (phase, step, epoch, info)
         lock(RUNS_LOCK) do
-            state.phase = string(nameof(typeof(phase)))
+            name = string(nameof(typeof(phase)))
+            # An epoch ends when the phase leaves `Checkpointing`: validation and record are done.
+            state.phase == "Checkpointing" && name != "Checkpointing" &&
+                (state.epoch_done = state.epoch)
+            name == state.phase || (state.phase_changes += 1)
+            state.phase = name
             step === nothing || (state.step = step)
             epoch === nothing || (state.epoch = epoch)
             hasproperty(info, :metrics) && info.metrics !== nothing &&
@@ -684,14 +691,23 @@ function _status_text(state::RunState)
         io, "run $(state.id)  kind=$(state.kind)  experiment=$(state.experiment)  ",
         "status=$(state.status)",
     )
-    if state.status === :running
-        println(io, "  phase: $(isempty(state.phase) ? "starting" : state.phase)")
+    running = state.status === :running
+    running && println(io, "  phase: $(isempty(state.phase) ? "starting" : state.phase)")
+    (running || state.epoch !== nothing) &&
         println(io, "  epoch: $(state.epoch === nothing ? "n/a" : state.epoch)")
+    (running || state.step !== nothing) &&
         println(io, "  step:  $(state.step === nothing ? "n/a" : state.step)")
-    end
     state.loss === nothing || println(io, "  latest train loss: $(state.loss)")
     state.val_metrics === nothing || println(io, "  val metrics: $(state.val_metrics)")
     state.run_dir === nothing || println(io, "  run_dir: $(state.run_dir)")
+    # A train run's own handle; an eval run on a `run_id` reuses one whose outcome is not its own.
+    if !running && state.kind === :train && state.nitro !== nothing
+        n = state.nitro
+        n.stop_reason === nothing || println(io, "  stop_reason: $(n.stop_reason)")
+        bc = n.best_checkpoint
+        bc === nothing ||
+            println(io, "  checkpoint: $(bc.path) (epoch $(bc.epoch), $(bc.metric)=$(bc.score))")
+    end
     state.nitro === nothing || println(io, "  logger: $(_logger_summary(state))")
     state.status === :completed && state.result !== nothing &&
         println(io, "  result: $(state.result)")
@@ -702,7 +718,8 @@ end
 # ── The tools ─────────────────────────────────────────────────────────────────────────
 #
 # Each handler is a named function with a docstring; KaimonGate reflects the signature into the MCP
-# schema and the docstring into the tool description. Handlers return immediately.
+# schema and the docstring into the tool description. Handlers return immediately, except
+# `nitro_wait`.
 
 """
     nitro_train(experiment; max_epochs, run_dir, seed, n_devs, accum, gradient_clip_norm,
@@ -733,9 +750,9 @@ then uses. `overrides` carries experiment-field values as a comma-separated `nam
 Julia literals, e.g. `overrides="width=128, labels=[1.0,2.0]"`; an unknown field or a key given in
 both places is an error.
 
-Poll `nitro_status(run_id=...)` until the run completes; `nitro_runs()` lists all runs.
-`nitro_stop(run_id=...)` stops it at the next step boundary; validation and the checkpoint still
-run.
+`nitro_wait(run_id=...)` blocks until the run completes; `nitro_status(run_id=...)` reports it
+at once and `nitro_runs()` lists all runs. `nitro_stop(run_id=...)` stops it at the next step
+boundary; validation and the checkpoint still run.
 
 ```julia
 nitro_train(experiment="MyModels.MnistMLP", max_epochs=40, run_dir="runs/mnist_v1")
@@ -774,9 +791,9 @@ function nitro_train(
     _launch_run!(state) do
         _train_task(state, experiment, overrides, kwargs, preset)
     end
-    return "started run $(state.id) (kind=train, experiment=$(experiment)). Poll \
-            `nitro_status(run_id=\"$(state.id)\")`; stop with \
-            `nitro_stop(run_id=\"$(state.id)\")`."
+    return "started run $(state.id) (kind=train, experiment=$(experiment)). Wait with \
+            `nitro_wait(run_id=\"$(state.id)\")` or poll `nitro_status(run_id=\"$(state.id)\")`; \
+            stop with `nitro_stop(run_id=\"$(state.id)\")`."
 end
 
 """
@@ -1079,12 +1096,100 @@ metrics; run_dir; the logger; and the result summary on completion or the error 
 Run ids come from the tool that started the run, or from `nitro_runs()`.
 """
 function nitro_status(run_id::AbstractString)
+    return _status_text(_require_run(run_id))
+end
+
+function _require_run(run_id::AbstractString)
     state = _get_run(run_id)
     state === nothing && error(
         "ReactantNitro ReactantNitroKaimonGateExt: no run `$(run_id)` in this session's registry; \
          `nitro_runs()` lists the ones there are."
     )
-    return _status_text(state)
+    return state
+end
+
+"""
+    nitro_wait(run_id; until="done") -> String
+
+Block until a run reaches a point, then report it as `nitro_status` does, after a first line saying
+why the wait ended. Use it instead of polling `nitro_status`. `until` is:
+
+- `"done"` (the default): the run is no longer running. A finished run returns at once.
+- `"epoch"`: the next epoch completes after the call starts (validated and checkpointed). A run
+  with no epochs, such as an evaluation, waits until it is done.
+- `"phase"`: the run's phase changes.
+
+Any `until` also returns when the run ends. The call sends a progress line about every 30 seconds
+(`epoch 7/40 step 1200 loss 0.031 (TrainStepping)`), which keeps it alive however long the run
+takes. Waiting only reads the run: it never stops, changes or slows it. A cancelled wait returns
+and the run continues; `nitro_stop` is how to stop a run.
+
+```julia
+nitro_wait(run_id="a1b2c3d4")                 # until the run finishes
+nitro_wait(run_id="a1b2c3d4", until="epoch")  # until the next epoch is checkpointed
+```
+"""
+function nitro_wait(run_id::AbstractString; until::String = "done")
+    return _wait_run(run_id, until)
+end
+
+const WAIT_UNTIL = ("done", "epoch", "phase")
+const WAIT_PROGRESS_S = 30.0    # well under Kaimon's 300 s silence limit
+
+# The loop runs in the handler's own task: `progress` and `is_cancelled` find the call through
+# task-local storage, which a spawned task does not inherit. `poll_s` is how quickly a met
+# condition returns; `interval_s` is how often a progress line goes out.
+function _wait_run(
+        run_id::AbstractString, until::AbstractString;
+        interval_s::Real = WAIT_PROGRESS_S, poll_s::Real = 1.0,
+        progress = KaimonGate.progress, cancelled = KaimonGate.is_cancelled,
+    )
+    until in WAIT_UNTIL || error(
+        "ReactantNitro ReactantNitroKaimonGateExt: `until` is \"done\", \"epoch\" or \"phase\"; \
+         got `$(repr(until))`."
+    )
+    state = _require_run(run_id)
+    start = _wait_snapshot(state)
+    next_progress = 0.0
+    while true
+        now = _wait_snapshot(state)
+        reason = _wait_reason(until, start, now)
+        reason === nothing || return reason * "\n" * _status_text(state)
+        cancelled() && return "wait cancelled; run $(state.id) continues. Call `nitro_wait` \
+            again to resume waiting.\n" * _status_text(state)
+        if time() >= next_progress
+            progress(now.line)
+            next_progress = time() + interval_s
+        end
+        sleep(min(poll_s, interval_s))
+    end
+    return
+end
+
+# One read under the registry lock, held only for the copy: the run's logger and monitor take the
+# same lock every step.
+function _wait_snapshot(s::RunState)
+    return lock(RUNS_LOCK) do
+        total = s.kind === :train && s.nitro !== nothing ? "/$(s.nitro.max_epochs)" : ""
+        epoch = s.epoch === nothing ? "-" : "$(s.epoch)$(total)"
+        step = s.step === nothing ? "-" : string(s.step)
+        loss = s.loss === nothing ? "-" : string(round(s.loss; sigdigits = 4))
+        phase = isempty(s.phase) ? "starting" : s.phase
+        (;
+            s.status, phase, s.phase_changes, s.epoch_done,
+            line = "epoch $epoch step $step loss $loss ($phase)",
+        )
+    end
+end
+
+function _wait_reason(until, start, now)
+    now.status === :running || return "wait ended: the run is $(now.status)."
+    if until == "epoch" && something(now.epoch_done, -1) > something(start.epoch_done, -1)
+        return "wait ended: epoch $(now.epoch_done) completed."
+    elseif until == "phase" && now.phase_changes > start.phase_changes
+        return "wait ended: phase changed from $(start.phase) to $(now.phase)."
+    end
+    return nothing
 end
 
 """
@@ -1159,7 +1264,7 @@ end
 
 Request a graceful stop of a running train or eval run. Training stops at the next step boundary,
 then validates, writes the checkpoint and exits through `Done`; an eval run stops at the next batch.
-Poll `nitro_status(run_id=...)` to see it finish.
+`nitro_wait(run_id=...)` returns when it has finished.
 """
 function nitro_stop(run_id::AbstractString)
     state = _get_run(run_id)
@@ -1215,6 +1320,7 @@ function _build_tools()
         KaimonGate.GateTool("nitro_export", nitro_export),
         KaimonGate.GateTool("nitro_runs", nitro_runs),
         KaimonGate.GateTool("nitro_status", nitro_status),
+        KaimonGate.GateTool("nitro_wait", nitro_wait),
         KaimonGate.GateTool("nitro_logger", nitro_logger),
         KaimonGate.GateTool("nitro_stop", nitro_stop),
     ]

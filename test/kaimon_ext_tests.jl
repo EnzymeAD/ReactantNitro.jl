@@ -228,7 +228,8 @@
         names = [t.name for t in EXT._build_tools()]
         @test names == [
             "nitro_setup", "nitro_train", "nitro_validate", "nitro_evaluate", "nitro_predict",
-            "nitro_export", "nitro_runs", "nitro_status", "nitro_logger", "nitro_stop",
+            "nitro_export", "nitro_runs", "nitro_status", "nitro_wait", "nitro_logger",
+            "nitro_stop",
         ]
         # The MCP schema comes from reflection: `experiment` must be a required string positional
         # and the run knobs typed optional kwargs, which is what an agent sees in tools/list.
@@ -259,6 +260,14 @@
         @test dat["is_kwarg"] == true
         @test dat["type_meta"]["kind"] == "string"
         @test occursin("builds no data by default", xmeta["description"])
+        # `nitro_wait` shows the agent `run_id` and `until` only; the test cadence stays internal.
+        wmeta = KaimonGate._reflect_tool(
+            only(t for t in EXT._build_tools() if t.name == "nitro_wait")
+        )
+        @test sort([a["name"] for a in wmeta["arguments"]]) == ["run_id", "until"]
+        @test only(a for a in wmeta["arguments"] if a["name"] == "run_id")["required"] == true
+        unt = only(a for a in wmeta["arguments"] if a["name"] == "until")
+        @test unt["required"] == false && unt["type_meta"]["kind"] == "string"
     end
 
     @testset "nitro_setup / setup_devices!" begin
@@ -407,7 +416,7 @@
             # Kaimon's session boot calls `serve()` with no tools AFTER the extension may have
             # registered; that call must keep the tools rather than wipe them.
             KaimonGate.serve(force = true, allow_mirror = false)
-            @test length(gate_tools()) == 10
+            @test length(gate_tools()) == 11
             @test EXT.reinstall_kaimon_tools() == true
         finally
             KaimonGate.stop()
@@ -475,7 +484,7 @@
         # rest of the testset proves nothing.
         @test get(got, "interactive", "<missing>") == "false"
         @test get(got, "at_load", "<missing>") == "0"
-        @test get(got, "after_serve", "<missing>") == "10"
+        @test get(got, "after_serve", "<missing>") == "11"
     end
 
     @testset "a train run's lifecycle" begin
@@ -500,6 +509,9 @@
         @test occursin("status=completed", text)
         @test occursin("latest train loss", text)
         @test occursin(dir, text)
+        @test occursin("epoch: 2", text)
+        @test occursin("stop_reason: completed", text)
+        @test occursin("checkpoint: " * dir, text)
         @test occursin(id, EXT.nitro_runs())
         # Re-reading the completed run's Nitro via the registry is how the eval tools reuse it.
         @test s.nitro !== nothing
@@ -879,6 +891,116 @@
             @test occursin("already", EXT.nitro_stop(id))
         finally
             # A failure above must not leave a 1000-epoch run behind on the worker.
+            EXT._get_run(id).status === :running && EXT.nitro_stop(id)
+        end
+    end
+
+    # A registry entry no task drives, for the wait tests that need to say when a run moves.
+    function fake_run(id; status = :running)
+        s = EXT.RunState(id, :train, "x")
+        s.status = status
+        s.phase, s.epoch, s.step, s.loss = "TrainStepping", 3, 12, 0.0312345
+        lock(() -> (EXT.RUNS[id] = s), EXT.RUNS_LOCK)
+        return s
+    end
+    # Change `s` under the registry lock after `delay` seconds, as the run's own task would.
+    later(f, s; delay = 0.3) = @async (sleep(delay); lock(() -> f(s), EXT.RUNS_LOCK))
+
+    @testset "nitro_wait: an unknown id, a bad `until`, a finished run" begin
+        @test_throws ErrorException EXT.nitro_wait("bogus")
+        @test_throws ErrorException EXT.nitro_wait("bogus"; until = "epoch")
+        s = fake_run("zw000001"; status = :completed)
+        s.result = "completed: fake"
+        @test_throws ErrorException EXT.nitro_wait(s.id; until = "forever")
+        for until in ("done", "epoch", "phase")
+            out = ""
+            t = @elapsed out = EXT.nitro_wait(s.id; until)
+            @test t < 5
+            @test startswith(out, "wait ended: the run is completed.")
+            # The rest is `nitro_status`'s text.
+            @test occursin(EXT.nitro_status(s.id), out)
+        end
+    end
+
+    @testset "nitro_wait: each `until`, with progress while waiting" begin
+        fast = (; interval_s = 0.02, poll_s = 0.01)
+        cases = (
+            ("done", s -> (s.status = :completed), "the run is completed"),
+            ("phase", s -> (s.phase = "Checkpointing"; s.phase_changes += 1), "phase changed"),
+            ("epoch", s -> (s.epoch_done = 3), "epoch 3 completed"),
+        )
+        for (i, (until, change, reason)) in enumerate(cases)
+            s = fake_run("zw00000$i")
+            lines = String[]
+            later(change, s)
+            out = EXT._wait_run(
+                s.id, until; fast..., progress = m -> push!(lines, m), cancelled = () -> false
+            )
+            @test occursin(reason, out)
+            @test length(lines) >= 2
+            @test first(lines) == "epoch 3 step 12 loss 0.03123 (TrainStepping)"
+            until == "phase" && @test occursin("from TrainStepping to Checkpointing", out)
+        end
+        # A phase change is not an epoch: `until = "epoch"` waits past one.
+        s = fake_run("zw000010")
+        later(s -> (s.phase = "Checkpointing"; s.phase_changes += 1), s; delay = 0.05)
+        later(s -> (s.epoch_done = 3), s; delay = 0.4)
+        quiet = (; fast..., progress = _ -> nothing, cancelled = () -> false)
+        out = EXT._wait_run(s.id, "epoch"; quiet...)
+        @test occursin("epoch 3 completed", out)
+        # A run that ends mid-wait ends any wait.
+        s = fake_run("zw000011")
+        later(s -> (s.status = :failed; s.error = "boom"), s)
+        out = EXT._wait_run(s.id, "epoch"; quiet...)
+        @test startswith(out, "wait ended: the run is failed.") && occursin("error: boom", out)
+    end
+
+    @testset "nitro_wait: a cancelled wait returns and leaves the run alone" begin
+        s = fake_run("zw000020")
+        polls = Ref(0)
+        out = EXT._wait_run(
+            s.id, "done"; interval_s = 0.02, poll_s = 0.01, progress = _ -> nothing,
+            cancelled = () -> (polls[] += 1) > 3,
+        )
+        @test startswith(out, "wait cancelled; run zw000020 continues.")
+        @test s.status === :running
+        # KaimonGate's own cancellation, found through the call's task-local request id.
+        rid = "nitro-wait-test-" * string(rand(UInt32))
+        KaimonGate.cancel_job!(rid)
+        out = task_local_storage(:gate_request_id, rid) do
+            EXT._wait_run(s.id, "done"; poll_s = 0.01)
+        end
+        @test startswith(out, "wait cancelled")
+        @test s.status === :running
+        lock(EXT.RUNS_LOCK) do
+            foreach(k -> startswith(k, "zw") && delete!(EXT.RUNS, k), collect(keys(EXT.RUNS)))
+        end
+    end
+
+    @testset "nitro_wait on a real run" begin
+        dir = mktempdir()
+        id = run_id(EXT.nitro_train(GATE_SPEC, max_epochs = 1000, run_dir = dir))
+        try
+            lines = String[]
+            rec(m) = push!(lines, m)
+            out = EXT._wait_run(id, "phase"; interval_s = 0.5, poll_s = 0.05, progress = rec)
+            @test occursin("wait ended: phase changed", out)
+            out = EXT._wait_run(id, "epoch"; interval_s = 0.5, poll_s = 0.05, progress = rec)
+            @test occursin(r"wait ended: epoch \d+ completed", out)
+            @test something(EXT._get_run(id).epoch_done, 0) >= 1
+            @test !isempty(lines)
+            # Once epochs have begun, the line carries the total.
+            @test occursin(
+                r"^epoch \d+/1000 step \d+ loss \S+ \(\w+\)$",
+                EXT._wait_snapshot(EXT._get_run(id)).line,
+            )
+            EXT.nitro_stop(id)
+            # The tool itself, at its own cadence: a stopping run ends within one poll.
+            out = EXT.nitro_wait(id)
+            @test startswith(out, "wait ended: the run is completed.")
+            @test occursin("stop_reason: requested", out)
+            @test occursin("checkpoint: " * dir, out)
+        finally
             EXT._get_run(id).status === :running && EXT.nitro_stop(id)
         end
     end
