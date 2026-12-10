@@ -17,6 +17,10 @@ A [`CheckpointRecord`](@ref) is a JLD2 file, and every value in it is a host val
 would serialize without complaint and fail later, in another process, so the framework converts on
 the way out and asserts at write time, naming the path of any leaf that is still on a device.
 
+Each file also embeds the run's eval forward program under a second JLD2 key, `programs`, so
+[`load_function`](@ref) can call the checkpoint without the model package; see
+[Frozen functions](frozen_functions.md).
+
 Beside the records sits a manifest, `manifest.jld2`, listing each kept file with its epoch, score,
 `stop_reason`, and the run, metric and mode that wrote it. Lookups and resume read the manifest and
 never open a record to find one. [`read_manifest`](@ref) lists it, and [`checkpoint_info`](@ref)
@@ -212,7 +216,8 @@ n = Nitro(MyExp(); weights = "runs/my_run/avg10.jld2")
 The file is an ordinary record outside the manifest, so retention never deletes it, and it refuses
 to be overwritten. Its `averaged_from` field names the spec, run, directory, files, epochs and
 weights it averages: [`checkpoint_info`](@ref) shows it, a handle loaded from it carries it as
-`nitro.averaged_from`, and an export records it in its provenance.
+`nitro.averaged_from`, and an export records it in its provenance. It embeds the averaged files'
+forward program when they all carry the same one, so [`load_function`](@ref) works on it.
 
 `restore_best = Average(Last(10))` ends `train!` holding the run's own average instead of its best
 checkpoint. Setup refuses a `keep` that cannot hold the selection, and a run that ends before it has

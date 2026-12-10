@@ -79,6 +79,7 @@ makedocs(;
             "Compile options" => "compile_options.md",
             "Export" => "export.md",
             "Batch resize" => "batch_resize.md",
+            "Frozen functions" => "frozen_functions.md",
         ],
         "API" => "api.md",
     ],

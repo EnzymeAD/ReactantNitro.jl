@@ -34,6 +34,21 @@ ReactantNitro.BatchResize.BatchResizeResult
 ReactantNitro.BatchResize.BatchResizeError
 ```
 
+## Embedded programs internals
+
+See [Frozen functions](frozen_functions.md).
+
+```@docs
+ReactantNitro.programs_record
+ReactantNitro.forward_signature
+ReactantNitro.note_forward_program!
+ReactantNitro.strip_sharding!
+ReactantNitro.serialize_portable
+ReactantNitro.read_programs
+ReactantNitro.program_summary
+ReactantNitro.averaged_programs
+```
+
 ## Export internals
 
 ```@docs
