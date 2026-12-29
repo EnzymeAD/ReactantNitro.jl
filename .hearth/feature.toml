@@ -1,0 +1,4 @@
+# Makes this repository a feature of Hearth, together with skills/. See setup.sh for what it installs.
+label = "ReactantNitro"
+about = "Reactant-first training for Lux models"
+adds = ["The Julia environment @reactant-nitro, with ReactantNitro and Lux. Projects still add the package themselves"]
